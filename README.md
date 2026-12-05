@@ -1,10 +1,21 @@
 # Webcode
 
-[简体中文](README.zh-CN.md)
+[![CI](https://github.com/maoka233/webcode/actions/workflows/ci.yml/badge.svg)](https://github.com/maoka233/webcode/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Webcode is a self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server for running coding tasks on your own machines. An MCP client can open a project, edit files and start a shell command. If the client disconnects during a build, reconnect with the job ID to read the exit code and the output you missed.
+[简体中文](README.zh-CN.md) · [Recovery Demo](docs/recovery-demo.md) · [Releases](https://github.com/maoka233/webcode/releases)
+
+Webcode is a self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server for running coding tasks on your own machines. An MCP client—such as [Grok Build](https://github.com/xai-org/grok-build) or Grok Remote MCP—can open a project, edit files and start a shell command. If the client disconnects during a build, reconnect with the job ID to read the exit code and the output you missed.
 
 A command runs in a separate process on the machine that owns the project. The node records the job and its operation ID in SQLite. If a client loses the response to an `exec` request, it can look up the operation or retry with the same ID. A retry of the original request returns the existing job.
+
+```mermaid
+flowchart LR
+  Client["Grok Build / MCP Client"] -->|Streamable HTTP or stdio| GW["Webcode Gateway"]
+  GW -->|Routed by work_id| Node["Webcode Node"]
+  Node --> DB[("SQLite State\njobs · cursors · op_id")]
+  Node --> Runner["Detached Job Runner\nsurvives node restart"]
+```
 
 ## Watch a job survive a restart
 
@@ -39,6 +50,28 @@ go build -trimpath -o bin/webcode ./cmd/webcode
 ```
 
 Use Streamable HTTP at `http://127.0.0.1:7331/mcp` in a compatible client. Check the node at `http://127.0.0.1:7331/healthz`. For a stdio client, have the client launch the same command with `--stdio` in place of `--listen 127.0.0.1:7331`. On Windows, build `./cmd/webcode` as `webcode.exe` and supply absolute paths for your project and state directories.
+
+### Connect from Grok Build
+
+Register the local Streamable HTTP node with [Grok Build](https://github.com/xai-org/grok-build) via the CLI:
+
+```sh
+grok mcp add --transport http webcode http://127.0.0.1:7331/mcp
+grok mcp doctor webcode
+```
+
+Or declare it statically in `~/.grok/config.toml` (or project-scoped `.grok/config.toml`):
+
+```toml
+[mcp_servers.webcode]
+url = "http://127.0.0.1:7331/mcp"
+```
+
+For stdio transport without running a separate listener:
+
+```sh
+grok mcp add webcode -- /path/to/webcode serve --node local --root "$HOME/webcode-projects" --state "$HOME/.local/share/webcode/local" --stdio
+```
 
 Start with `workspace_open` and keep the returned `work_id`. Use it with `read`, `search`, `edit` or `exec`. An edit can require the SHA-256 returned by `read` so a concurrent change is detected. For a running command, save the `job_id` and the `next_cursor` returned with each read. For a lost submission response, `context` can look up `operation:<operation_id>`. The [recovery reference](docs/reliability-026.md) gives the arguments and response fields.
 

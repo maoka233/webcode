@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Unit and integration tests
+        run: go test ./...
+      - name: Race detector tests
+        env:
+          RN_NEXT_RUNNER_RACE: "1"
+        run: go test -race ./...
+      - name: Build and run disconnect-recovery selftest
+        run: |
+          demo_dir="$(mktemp -d)"
+          go build -trimpath -o "$demo_dir/webcode" ./cmd/webcode
+          "$demo_dir/webcode" selftest --out "$demo_dir/result"
+          python3 - "$demo_dir/result/report.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report_path = Path(sys.argv[1])
+          report = json.loads(report_path.read_text())
+          steps = {step["name"]: step["passed"] for step in report["steps"]}
+          passed = sum(1 for ok in steps.values() if ok)
+          total = len(steps)
+          print(f"selftest passed {passed} of {total}")
+          for req in ("task_running_before_restart", "frontend_restart_and_cursor", "operation_deduplication"):
+              assert steps.get(req) is True, f"expected {req}=True, got {steps.get(req)}"
+          assert passed == total and total > 0, f"not all checks passed: {steps}"
+          marker = next(report_path.parent.rglob("marker"))
+          assert marker.read_text() == "once", f"unexpected marker: {marker.read_text()!r}"
+          PY
