@@ -1,15 +1,36 @@
 # Webcode
 
-Webcode 是一个自托管的 MCP 服务，让兼容 MCP 的客户端在你选定的电脑上读写项目文件、运行命令，并在客户端断开后找回任务结果。一个节点就能使用，多台电脑可以共用一个网关。当前源码版本为 **0.2.11-dev**。
+[简体中文](README.zh-CN.md)
 
-## 在本机运行
+Webcode is a self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server for running coding tasks on your own machines. An MCP client can open a project, edit files and start a shell command. If the client disconnects during a build, reconnect with the job ID to read the exit code and the output you missed.
 
-需要 Git 和 Go。Go 模块声明 Go 1.25，并选用 Go 1.27.1 工具链。以下命令适用于 macOS 或 Linux，在仓库根目录执行：
+A command runs in a separate process on the machine that owns the project. The node records the job and its operation ID in SQLite. If a client loses the response to an `exec` request, it can look up the operation or retry with the same ID. A retry of the original request returns the existing job.
+
+## Watch a job survive a restart
+
+The built-in demo starts a shell command that prints `before`, waits six seconds, prints `after`, and appends `once` to a file. While the command is sleeping, the demo closes the gateway connection and kills the node process that served the request. It reconnects, reads from the saved output position and submits the original operation again.
+
+| Check | Observed result |
+| --- | --- |
+| Read the original job after restarting the node | Exit code `0`; the saved cursor returns only `after` |
+| Submit the same operation ID and command again | The original job ID is returned |
+| Read the marker file | Its entire contents are `once` |
+
+Run this from the repository root on macOS or Linux with Go 1.27.1. The demo creates an isolated node, gateway and temporary credentials on your own computer.
+
+```sh
+demo_dir="$(mktemp -d)"
+go build -trimpath -o "$demo_dir/webcode" ./cmd/webcode
+"$demo_dir/webcode" selftest --out "$demo_dir/result"
+```
+
+Read the [reproduction and checked results](docs/recovery-demo.md), including the [proposed Grok Remote MCP test](docs/recovery-demo.md#a-proposed-grok-remote-mcp-test), or inspect the [test that stops and restarts the node](internal/selftest/selftest.go).
+
+## Connect a client
 
 ```sh
 mkdir -p bin "$HOME/webcode-projects"
 go build -trimpath -o bin/webcode ./cmd/webcode
-./bin/webcode version
 ./bin/webcode serve \
   --node local \
   --root "$HOME/webcode-projects" \
@@ -17,33 +38,29 @@ go build -trimpath -o bin/webcode ./cmd/webcode
   --listen 127.0.0.1:7331
 ```
 
-在同一台电脑的客户端中选择 Streamable HTTP，填入 `http://127.0.0.1:7331/mcp`。健康检查位于 `/healthz`。支持 stdio 的客户端可直接启动 `webcode serve`，沿用上面的 `--node`、`--root` 和 `--state`，把 `--listen 127.0.0.1:7331` 换成 `--stdio`。Windows 可以用相同的 Go 包构建 `webcode.exe`，命令中的目录使用本机绝对路径。
+Use Streamable HTTP at `http://127.0.0.1:7331/mcp` in a compatible client. Check the node at `http://127.0.0.1:7331/healthz`. For a stdio client, have the client launch the same command with `--stdio` in place of `--listen 127.0.0.1:7331`. On Windows, build `./cmd/webcode` as `webcode.exe` and supply absolute paths for your project and state directories.
 
-节点使用启动它的操作系统账户权限。项目根目录用于组织工作，Shell 命令仍拥有该账户的文件和网络访问权限。保持开发示例监听本机回环地址，远程连接使用下方的认证配置。
+Start with `workspace_open` and keep the returned `work_id`. Use it with `read`, `search`, `edit` or `exec`. An edit can require the SHA-256 returned by `read` so a concurrent change is detected. For a running command, save the `job_id` and the `next_cursor` returned with each read. For a lost submission response, `context` can look up `operation:<operation_id>`. The [recovery reference](docs/reliability-026.md) gives the arguments and response fields.
 
-## 一次工作怎样恢复
+## Connect more machines
 
-1. 调用 `context` 查看节点。使用 `workspace_open` 指定绝对项目路径、目标和唯一的 `operation_id`。通过网关时还需指定目标 `node_id`。
-2. 保留返回的完整 `work_id`，用它调用 `read`、`search`、`write` 或 `edit`。`read` 会返回文件摘要，可以用它防止覆盖并发修改。
-3. 使用 `exec` 启动命令，保存返回的 `job_id`。客户端断开后，重新连接并调用 `job_read` 读取退出状态和增量输出。若提交请求时失去响应，用同一个 `operation_id` 查询或重试原请求。
-4. `job_input` 可发送标准输入，`job_cancel` 提交取消请求，`checkpoint` 保存任务说明和证据引用。状态数据库、日志、凭据应放在项目的版本控制目录外。
+A gateway presents one MCP endpoint and routes each work handle back to its node. Jobs and logs stay on that node. Shell commands run with the node user's operating-system permissions. Keep the single-node example on loopback and configure authentication before making it remotely accessible.
 
-## 网关与认证
+- [Node setup and certificate pairing](docs/node-quickstart.md)
+- [Gateway routing](docs/gateway.md) and [HTTPS tunnel nodes](docs/cloudflare-nodes-029.md)
+- [OAuth login and PKCE](docs/oauth-login.md)
+- [Optional desktop controls](docs/computer-use.md)
 
-`webcode gateway` 根据配置把请求转给指定节点。节点身份固定在工作句柄中。跨主机连接支持双向 TLS，以及 HTTPS 配合独立节点凭据。单所有者授权服务 `webcode-auth` 提供浏览器同意页、OAuth 授权码、S256 PKCE、动态客户端注册和刷新令牌轮换。
+## Development
 
-- [节点自测与证书配对](docs/node-quickstart.md) 提供 Windows、macOS 和 Linux 的自测方法，以及私钥、证书申请和签发命令。
-- [网关与节点配置](docs/gateway.md) 提供配置示例、节点身份和路由规则。[HTTPS 与 Cloudflare Tunnel 节点](docs/cloudflare-nodes-029.md) 涵盖通过隧道连接远端机器。
-- [OAuth 登录](docs/oauth-login.md) 说明如何构建授权服务、配置属于你的 HTTPS 地址，并从 MCP 客户端完成授权。
-- [桌面操作](docs/computer-use.md) 介绍可选的观察与操作接口。在 macOS 上可配置原生辅助程序或 [Peekaboo](docs/peekaboo-backend.md) 并授予相应桌面权限。
-
-## 验证
+The [Go module](go.mod) declares Go 1.25 and selects the Go 1.27.1 toolchain. It uses the official Go MCP SDK and a local SQLite database. The [job runner](internal/node/runner.go), [node recovery tests](internal/node/recovery_test.go) and [gateway recovery test](internal/gateway/recovery_test.go) cover different parts of the execution path.
 
 ```sh
 go test ./...
 RN_NEXT_RUNNER_RACE=1 go test -race ./...
 go vet ./...
-./bin/webcode selftest --out "$(mktemp -d)/result"
 ```
 
-`selftest` 在独立的临时状态目录中启动本机节点，并通过 MCP 实际验证文件操作、命令、去重、取消和重连。输出包括逐项结果。使用新建的输出目录，因为已有结果不会被覆盖。
+## License
+
+Project code is available under the [MIT License](LICENSE).
